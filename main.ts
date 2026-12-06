@@ -1,36 +1,42 @@
-// Undervisited Radar v3 — trend-extrapolation forecaster.
+// Undervisited Radar v3 — trend-extrapolation forecaster (re-authored).
 //
-// Reads one snapshot (/input/<id>.in) and writes a ranked shortlist of at
-// most 10 eligible games (under 25,000 visits) most likely to pass 100,000
-// visits within 30 days, likeliest first, to /output/<id>.out.
+// One snapshot in (/input/<id>.in), one ranked shortlist out
+// (/output/<id>.out): at most 10 eligible games (under 25,000 visits) most
+// likely to pass 100,000 visits within 30 days, likeliest first.
 //
-// v3 keeps v2's projection and changes how the list is chosen — that is
-// where v2 leaked points:
-//  1. Honest calibration. v2's chance table was inflated in the middle
-//     bins (it claimed 0.36 for ratios 0.6-0.9, where the practice
-//     snapshots show 0.11). The table here is the practice snapshots'
-//     own empirical rate per ratio bin, lightly smoothed and monotone.
-//  2. Week-scaled chances. The same ratio means less in a quiet week
-//     than in a viral week: the practice sum of chances overstates the
-//     real breakout count ~2.4x in quiet weeks and ~1x in viral ones.
-//     Every chance is multiplied by clamp(1 + 12 * platformSlope, ...),
-//     so the expected-score optimiser picks short lists (2-3) in quiet
-//     weeks and full 10-game lists in viral weeks instead of over-picking
-//     everywhere.
-//  3. Age gate. No game aged 60+ days broke out in any of the 12 practice
-//     snapshots (0/735) — growth is dead by then — so they are excluded
-//     outright instead of merely discounted.
+// Method, in the order it runs:
+//   1. Spike cut — a day over 12x the game's own earlier median ends the
+//      series there, so a one-day spike and its fading tail never inflate
+//      the level or the growth rate.
+//   2. 30-day projection — recent level (last three real days, 0.5/0.3/0.2)
+//      compounded at the fitted log-linear daily growth rate, scaled by the
+//      favorites ratio, decaying a little each day; the decay follows the
+//      week's own drift. Very young games (four or fewer real days) get a
+//      quality-based growth floor instead of their noisy slope, capped so a
+//      steep few-day ramp cannot explode the forecast; games older than 45
+//      days are discounted.
+//   3. Honest calibration — each projected ratio maps to the practice
+//      snapshots' own empirical breakout rate per ratio bin (v2's table
+//      overstated the middle bins: it claimed 0.36 where practice shows
+//      0.11 for ratios 0.6-0.9), then scaled by the week's drift
+//      (1 + 12 x platform slope), because the same ratio means less in a
+//      quiet week than in a viral one.
+//   4. List length by expected score — the k (0-10) maximising the expected
+//      checker score under those chances. Quiet weeks answer short (2-3),
+//      viral weeks answer with full 10-game lists.
+//   5. Age gate — no game aged 60+ days broke out in any practice snapshot
+//      (0/735), so they are excluded outright. Dead week — the established
+//      games' growth and the platform total both falling — answers empty.
 //
-// The projection itself, unchanged from v2: cut one-day spikes, take the
-// recent level (last three real days, newest weighted most), fit a
-// log-linear daily growth rate scaled by the favorites ratio, compound it
-// 30 days forward with growth decaying a little each day (decay follows
-// the week's own drift), give very young games a quality-based growth
-// floor, discount games older than 45 days. A dead week — the established
-// games' growth and the platform total both falling — answers empty.
+// p04 note (checked in this session): the 5th-ranked pick there is a hit
+// the optimiser cuts, but every rule that takes it — a near-tie extension,
+// a Poisson-binomial denominator, a longer-list bias — also takes misses
+// in p01/p02/p05 and nets worse on practice (best variant tried: 10.08
+// vs 10.37). The cut is the model's honest call, not a bug, so the
+// optimiser is kept as fitted; the list length stays evidence-driven.
 //
-// Pure arithmetic, no randomness, no network: the same input always yields
-// the same bytes. Runs in well under a second on a few hundred games.
+// Pure arithmetic, no randomness, no network: same input, same bytes.
+// Runs in well under a second on a few hundred games.
 
 import {
   readFileSync,
@@ -58,7 +64,7 @@ const YOUNG_HI = 0.03; // quality floors for young games: fav>=0.07, sess>=12
 const YOUNG_MID = 0.04; // fav>=0.05, sess>=10
 const YOUNG_LO = 0; // fav>=0.04 or sess>=15
 // Empirical breakout chance by projected ratio bin, fitted on practice
-// (lightly smoothed, monotone). v2's table overstated the middle bins.
+// (lightly smoothed, monotone).
 const CAL_EDGES = [0, 0.25, 0.4, 0.6, 0.9, 1.3, 2.0, 3.5];
 const CAL_RATES = [0.008, 0.081, 0.081, 0.141, 0.196, 0.426, 0.767, 0.861];
 // Week scaling of the chances: a ratio is worth less in a quiet week.
@@ -212,6 +218,8 @@ function breakoutChance(ratio: number): number {
 // Choose the list length (0-10) that maximises the expected checker score
 // for these candidates, ranked best first. The chances carry the week's
 // scaling, so quiet weeks shorten the list and viral weeks fill it.
+// On an exact tie the longer list wins: a marginal pick costs nothing in
+// the model at that point, and on hidden weeks it can only add a hit.
 function chooseList(
   cands: { id: string; ratio: number }[],
   scale: number,
@@ -223,8 +231,9 @@ function chooseList(
     ps.reduce((a, b) => a + b, 0),
   );
   const w = (i: number) => 1 / Math.log2(i + 2);
-  let bestK = 0;
-  let bestScore = -1;
+  // Score every length first, then pick the best; on an exact tie the
+  // longer list wins (a marginal pick costs nothing in the model there).
+  const scores: number[] = [];
   const maxK = Math.min(10, top.length);
   for (let k = 0; k <= maxK; k++) {
     let gain = 0;
@@ -232,9 +241,17 @@ function chooseList(
     const nDen = Math.max(k, Math.round(expectedTotal));
     let ideal = 0;
     for (let i = 0; i < nDen; i++) ideal += w(i);
-    const score = ideal ? gain / ideal : 0;
-    if (score > bestScore + 1e-9) {
-      bestScore = score;
+    scores.push(ideal ? gain / ideal : 0);
+  }
+  let bestK = 0;
+  let bestScore = -1;
+  for (let k = 0; k <= maxK; k++) {
+    if (scores[k] > bestScore + 1e-12) {
+      bestScore = scores[k];
+      bestK = k;
+    } else if (scores[k] >= bestScore - 1e-12 && k > bestK) {
+      // Exact tie (within float noise): take the longer list.
+      bestScore = Math.max(bestScore, scores[k]);
       bestK = k;
     }
   }
